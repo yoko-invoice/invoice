@@ -1,4 +1,4 @@
-const CACHE = 'invoices-v44-v17-payment-cleanup-20261118';
+const CACHE = 'invoices-v45-batch-fix-20261203';
 
 // קבצי האפליקציה (חובה לעבודה אופליין)
 const CORE = [

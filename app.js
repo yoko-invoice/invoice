@@ -1997,7 +1997,7 @@
                     ? { item: pendingInboxItem, group: splitScanState.groups[splitScanState.idx] } : null;
                 if (splitSave) {
                     const ownersWrite = splitOwnershipWrite(splitSave.item, splitSave.group, noteId, { number: noteNumber, supplier, kind: 'תעודת משלוח' });
-                    const batch = writeBatch();
+                    const batch = writeBatch(db);
                     batch.set(doc(getInvoicesCollection(), noteId), data, { merge: true });
                     batch.set(doc(inboxCol(), splitSave.item.id), ownersWrite, { merge: true });
                     await ackOrQueue(batch.commit(), 20000, "שמירת התעודה");
@@ -4314,7 +4314,7 @@
                 if (splitSave) {
                     const meta = { number: invoiceNumber, supplier, kind: amount < 0 ? 'חשבונית זיכוי' : (isIncome ? 'חשבונית הכנסה' : 'חשבונית') };
                     const ownersWrite = splitOwnershipWrite(splitSave.item, splitSave.group, invoiceId, meta);
-                    const batch = writeBatch();
+                    const batch = writeBatch(db);
                     batch.set(doc(getInvoicesCollection(), invoiceId), invData, { merge: true });
                     batch.set(doc(inboxCol(), splitSave.item.id), ownersWrite, { merge: true });
                     await ackOrQueue(batch.commit(), 20000, "שמירת החשבונית");

@@ -1,4 +1,4 @@
-const CACHE = 'invoices-v46-split-skip-20261203';
+const CACHE = 'invoices-v47-opened-mark-20261203';
 
 // קבצי האפליקציה (חובה לעבודה אופליין)
 const CORE = [

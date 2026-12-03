@@ -241,6 +241,32 @@ try {
     log('single recognition round', window.__recogCalls.length === 4);
   }
 
+  else if (scenario === 'opened') {
+    // סימון "נפתח" על פריט המתנה: נכתב בפתיחה, נשאר pending, ומוצג ברשימה עם תאריך+שעה
+    cannedSingle('88001122', false, 250);
+    await openItemFromInbox();
+    await waitFor(() => formVisible(), 'confirm form');
+    await waitFor(() => inboxDoc() && inboxDoc().openedAt, 'openedAt written');
+    log('openedAt written on open', !!inboxDoc().openedAt, String(inboxDoc().openedAt));
+    log('openCount is 1', Number(inboxDoc().openCount) === 1, String(inboxDoc().openCount));
+    log('status stays pending', inboxDoc().status === 'pending');
+    await cancelSplitReview();
+    const modal = await waitFor(() => document.getElementById('inboxModalBox'), 'inbox modal reopened');
+    await waitFor(() => modal.textContent.includes('נפתח'), 'opened marker');
+    log('opened marker shown', true);
+    log('marker has date+time', /\d{2}\.\d{2}.{0,4}\d{2}:\d{2}/.test(modal.textContent), modal.textContent.match(/נפתח[^\n]*/) && modal.textContent.match(/נפתח[^\n]*/)[0]);
+    log('no repeat count on first open', !modal.textContent.includes('פעמים'));
+    const btn2 = await waitFor(() => [...modal.querySelectorAll('button')].find(b => b.textContent.includes('פתח לבדיקה')), 'open button again');
+    btn2.click();
+    await waitFor(() => formVisible(), 'confirm form again');
+    await waitFor(() => Number(inboxDoc().openCount) === 2, 'openCount 2');
+    log('second open counted', true, String(inboxDoc().openCount));
+    await cancelSplitReview();
+    await waitFor(() => document.getElementById('inboxModalBox') && document.getElementById('inboxModalBox').textContent.includes('2 פעמים'), 'repeat marker');
+    log('repeat marker shows count and last time', true, document.getElementById('inboxModalBox').textContent.match(/נפתח[^\n]*/)[0]);
+    window.__shotReady = true;
+  }
+
   else if (scenario === 'emailsplit') {
     // פריט מקור מהמייל (בלי originalPath): אותן הבטחות פיצול כמו פריט מכשיר -
     // בעלות-עמודים נכתבת אחרי כל שמירה, מזהים יציבים, והפריט נסגר כשכל העמודים נשמרו

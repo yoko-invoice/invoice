@@ -1136,6 +1136,7 @@
                     <div style="font-size:0.85em; color:#555;">${kind} ${esc(f.invoiceNumber || '')} ${esc(f.invoiceDate || '')}</div>
                     <div style="font-size:0.78em; color:#888; direction:ltr; text-align:right;">${esc(it.fromEmail || '')} | ${esc(it.subject || '')}</div>
                     <div style="font-size:0.75em; color:#888;">מקור: ${esc(importedSourceLabel(it.source))} ${esc(it.account || '')}</div>
+                    ${inboxOpenedLine(it)}
                     <div id="inboxDup_${esc(it.id)}" style="font-size:0.85em; color:#c0392b; font-weight:bold;"></div>
                     <div style="display:flex; gap:6px; margin-top:6px;">
                         <button type="button" data-recognition-new ${recognitionBusy()||recognitionReviewOpen()?'disabled':''} onclick="openInboxItem('${esc(it.id)}')" style="margin:0; padding:6px 10px; background:#27ae60;">פתח לבדיקה ושמירה</button>
@@ -1149,6 +1150,16 @@
             html += seenTxt;
             box.innerHTML = html;
             inboxItems.forEach(it => inboxIsLikelyDup(it).then(d => { const el = document.getElementById('inboxDup_' + it.id); if (el && d) el.textContent = '⚠️ ייתכן שכבר קיימת במערכת'; }));
+        }
+        // שורת "נפתח" בפריט המתנה: מסמנת שהקובץ כבר נפתח, עם התאריך והשעה של הפתיחה האחרונה
+        function inboxOpenedLine(it) {
+            if (!it.openedAt) return '';
+            const d = new Date(it.openedAt);
+            if (isNaN(d)) return '';
+            const when = d.toLocaleString('he-IL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+            const times = Number(it.openCount) || 1;
+            const label = times > 1 ? `👁 נפתח כבר ${times} פעמים · לאחרונה ${when}` : `👁 נפתח ${when}`;
+            return `<div style="font-size:0.78em; color:#1e8449; font-weight:bold;">${esc(label)}</div>`;
         }
         window.dismissInboxItem = async function(id) {
             if (!await appConfirm("להתעלם מהמסמך הזה? הוא יוסר מהרשימה.")) return;
@@ -1194,6 +1205,9 @@
                     file = new File([u8], j.filename || 'invoice', { type: j.mime || 'application/octet-stream' });
                 }
                 if(!recognitionCurrent(flow))return;
+                // סימון "נפתח" על פריט ההמתנה: נשמרים תאריך+שעה של הפתיחה האחרונה ומספר הפתיחות,
+                // כדי שברשימת ההמתנה יראו אילו קבצים כבר נפתחו (גם אם לא נשמרו בסוף)
+                setDoc(doc(inboxCol(), it.id), { openedAt: new Date().toISOString(), openCount: (Number(it.openCount) || 0) + 1 }, { merge: true }).catch(() => {});
                 pendingInboxItem = it;
                 returnToInboxAfterForm = true;
                 closeInboxModal();

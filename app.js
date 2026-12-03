@@ -2003,6 +2003,7 @@
                     await ackOrQueue(batch.commit(), 20000, "שמירת התעודה");
                     splitSave.item.splitOwners = ownersWrite.splitOwners;
                     splitSave.item.splitOwnersMeta = ownersWrite.splitOwnersMeta;
+                    splitSave.item.splitSkipped = ownersWrite.splitSkipped;
                 } else {
                     await ackOrQueue(setDoc(doc(getInvoicesCollection(), noteId), data, { merge: true }), 20000, "שמירת התעודה");
                 }
@@ -3111,21 +3112,34 @@
         }
         // בונה את עדכון הבעלות לשמירה הנוכחית; נכתב באותו batch אטומי עם רשומת המסמך עצמה -
         // או ששניהם נשמרים או שאף אחד, כך שכשל ברשת לא משאיר רשומה בלי בעלות (שהייתה מייצרת כפילות ב-retry)
+        // עמודים שהמשתמש הוריד בכוונה מהבחירה (לא נעולים כי נשמרו כבר): נחשבים "דולגו בכוונה", לא "נשכחו"
+        function splitSkippedPageNumbers(group) {
+            return group.pageIdxs.filter((p, j) => selectedScanPages[j] === false && !lockedScanPages[j]).map(p => p + 1);
+        }
         function splitOwnershipWrite(item, group, invoiceId, meta) {
             const owners = Object.assign({}, item.splitOwners || {});
             splitSavedPageNumbers(group).forEach(p => { owners[String(p)] = invoiceId; });
             const ownersMeta = Object.assign({}, item.splitOwnersMeta || {});
             ownersMeta[invoiceId] = meta;
-            return { splitOwners: owners, splitOwnersMeta: ownersMeta };
+            const skipped = Object.assign({}, item.splitSkipped || {});
+            splitSkippedPageNumbers(group).forEach(p => { skipped[String(p)] = true; });
+            Object.keys(owners).forEach(k => { delete skipped[k]; });
+            return { splitOwners: owners, splitOwnersMeta: ownersMeta, splitSkipped: skipped };
+        }
+        function splitHandledMap(item, st) {
+            const out = {};
+            Object.keys(Object.assign({}, (st && st.sessionSkipped) || {}, (item && item.splitSkipped) || {})).forEach(k => { out[k] = 'skipped'; });
+            Object.keys(Object.assign({}, (st && st.sessionOwners) || {}, (item && item.splitOwners) || {})).forEach(k => { out[k] = 'saved'; });
+            return out;
         }
         // סגירת פריט התור מותרת רק כשכל עמוד מקור בקובץ נשמר באיזושהי רשומה - לא סתם "הגענו לקבוצה האחרונה"
         function splitAllPagesAccounted(item, st) {
-            const owners = (item && item.splitOwners) || {};
-            return st.pages.every((_, i) => owners[String(i + 1)]);
+            const h = splitHandledMap(item, st);
+            return st.pages.every((_, i) => h[String(i + 1)]);
         }
         function splitUnaccountedPages(item, st) {
-            const owners = (item && item.splitOwners) || {};
-            return st.pages.map((_, i) => i + 1).filter(p => !owners[String(p)]);
+            const h = splitHandledMap(item, st);
+            return st.pages.map((_, i) => i + 1).filter(p => !h[String(p)]);
         }
         // דילוג על מסמך שכבר נשמר: מתקדם למסמך הבא, ובסוף הסדרה סוגר את פריט התור
         async function advanceSplitSkip() { await advanceSplitReview('saved'); }
@@ -3334,13 +3348,14 @@
             if(!splitScanState||pendingInboxItem)return;
             const st=splitScanState;st.sessionOwners ||= {};st.sessionOwnersMeta ||= {};
             splitSavedPageNumbers(st.groups[st.idx]).forEach(p=>st.sessionOwners[String(p)]=id);
+            st.sessionSkipped ||= {};splitSkippedPageNumbers(st.groups[st.idx]).forEach(p=>{st.sessionSkipped[String(p)]=true;});
             st.sessionOwnersMeta[id]=meta;
         }
         async function advanceSplitReview(status) {
             const st=splitReviewState();if(!st)return;
             if(status==='saved'){
-                const owned=pendingInboxItem?.splitOwners||st.sessionOwners||{};
-                const complete=st.groups[st.idx].pageIdxs.every(p=>owned[String(p+1)]);
+                const handled=splitHandledMap(pendingInboxItem,st);
+                const complete=st.groups[st.idx].pageIdxs.every(p=>handled[String(p+1)]);
                 st.reviewStatus[st.idx]=complete?'saved':'deferred';
                 // A partial save must reopen from original page ownership, never a stale full-amount draft.
                 delete st.drafts[st.idx];
@@ -3355,8 +3370,18 @@
             const box=document.createElement('div');box.id='splitReviewEnd';box.style.cssText='position:fixed;inset:0;z-index:1001;background:#0008;display:flex;align-items:center;justify-content:center;padding:12px;direction:rtl';
             const saved=Object.values(st.reviewStatus).filter(x=>x==='saved').length;
             const remaining=st.groups.map((_,i)=>i).filter(i=>st.reviewStatus[i]!=='saved');
-            box.innerHTML='<div style="background:white;border-radius:12px;padding:16px;max-width:520px;width:100%;max-height:85vh;overflow:auto"><h3>בדיקת המסמכים</h3><p>'+saved+' מתוך '+st.groups.length+' מסמכים נשמרו. '+remaining.length+' מחכים לבדיקה.</p><div id="splitReturnChoices"></div><p style="font-size:0.85em">טיוטות זמינות רק כל עוד המסך פתוח. יציאה או רענון לא שומרים אותן. דילוג לא מאשר מסמך.</p><button type="button" id="splitReviewExit" style="background:#647887">'+(remaining.length?'סיים לעת עתה':'סיום')+'</button></div>';
+            const unacc=splitUnaccountedPages(pendingInboxItem,st);
+            box.innerHTML='<div style="background:white;border-radius:12px;padding:16px;max-width:520px;width:100%;max-height:85vh;overflow:auto"><h3>בדיקת המסמכים</h3><p>'+saved+' מתוך '+st.groups.length+' מסמכים נשמרו. '+(remaining.length?remaining.length+' עוד לא נשמרו.':'הכול טופל.')+'</p>'+(unacc.length?'<p>עמודים שלא נשמרו: '+unacc.join(', ')+'. אם הם לא נחוצים, לחץ על הכפתור הירוק כדי לסיים.</p>':'')+'<div id="splitSkipRest"></div><div id="splitReturnChoices"></div><p style="font-size:0.85em">טיוטות זמינות רק כל עוד המסך פתוח. יציאה או רענון לא שומרים אותן. דילוג לא מאשר מסמך.</p><button type="button" id="splitReviewExit" style="background:#647887">'+(remaining.length?'סיים לעת עתה':'סיום')+'</button></div>';
             remaining.forEach(i=>{const b=document.createElement('button');b.type='button';const info=splitGroupParts(st.groups[i],st.results);b.textContent='חזור לבדיקה: מסמך '+(i+1)+(info.num?' · '+info.num:'')+(st.reviewStatus[i]==='deferred'?' (דולג)':'');b.onclick=async()=>{if(splitNavigationBusy)return;splitNavigationBusy=true;splitNavBusy(true);try{box.remove();st.idx=i;await presentSplitDocument();}finally{splitNavigationBusy=false;splitNavBusy(false);}};box.querySelector('#splitReturnChoices').appendChild(b);});
+            if(unacc.length&&pendingInboxItem){const sb=document.createElement('button');sb.type='button';sb.style.background='#2e7d32';sb.textContent='סיום - העמודים שלא נשמרו לא נחוצים';
+                sb.onclick=async()=>{if(splitNavigationBusy)return;splitNavigationBusy=true;splitNavBusy(true);try{
+                    if(!await appConfirm('עמודים '+unacc.join(', ')+' לא יישמרו ולא יופיעו בשום חשבונית. הקובץ יצא מההמתנה. לסיים?'))return;
+                    const sk=Object.assign({},pendingInboxItem.splitSkipped||{});unacc.forEach(p=>{sk[String(p)]=true;});
+                    await setDoc(doc(inboxCol(),pendingInboxItem.id),{splitSkipped:sk,status:'approved',approvedAt:new Date().toISOString()},{merge:true});
+                    pendingInboxItem.splitSkipped=sk;box.remove();splitScanState=null;finishCancelInvoiceEntry();
+                }catch(e){alert('לא ניתן לסיים כרגע. המסמכים נשארו לבדיקה: '+e.message);}
+                finally{splitNavigationBusy=false;splitNavBusy(false);}};
+                box.querySelector('#splitSkipRest').appendChild(sb);}
             box.querySelector('#splitReviewExit').onclick=async()=>{if(splitNavigationBusy)return;splitNavigationBusy=true;splitNavBusy(true);try{if(remaining.length&&!await appConfirm('יציאה תמחק את הטיוטות שלא נשמרו במסך הזה. '+(pendingInboxItem?'הקובץ המקורי יישאר בהמתנה; פתיחתו מחדש תפעיל זיהוי חדש.':'רשומות שכבר נשמרו לא יימחקו; תוצאות הזיהוי שלא נשמרו יאבדו.')+' לצאת?'))return;
                 if(!remaining.length&&pendingInboxItem&&splitAllPagesAccounted(pendingInboxItem,st)){await setDoc(doc(inboxCol(),pendingInboxItem.id),{status:'approved',approvedAt:new Date().toISOString()},{merge:true});}
                 box.remove();splitScanState=null;finishCancelInvoiceEntry();
@@ -4320,6 +4345,7 @@
                     await ackOrQueue(batch.commit(), 20000, "שמירת החשבונית");
                     splitSave.item.splitOwners = ownersWrite.splitOwners;   // מצב מקומי רק אחרי הצלחה
                     splitSave.item.splitOwnersMeta = ownersWrite.splitOwnersMeta;
+                    splitSave.item.splitSkipped = ownersWrite.splitSkipped;
                 } else {
                     await ackOrQueue(
                         setDoc(doc(getInvoicesCollection(), invoiceId), invData, { merge: true }),

@@ -23,7 +23,7 @@
         // האחסון נשאר חתום (סכום < 0 = זיכוי) כדי שהדוחות, הסיכומים, הייצוא וההדפסות לא ישתנו.
         function isCreditModeOn() {
             const cb = document.getElementById('creditModeToggle');
-            return Boolean(cb && cb.checked) && scanMode !== 'delivery';
+            return Boolean(cb && cb.checked);
         }
         function readEffectiveInvoiceAmount() {
             const v = readInvoiceAmount();
@@ -33,23 +33,24 @@
         function setCreditMode(on) {
             const cb = document.getElementById('creditModeToggle');
             if (!cb) return;
-            cb.checked = Boolean(on) && scanMode !== 'delivery';
+            cb.checked = Boolean(on);
             updateCreditModeUI();
         }
         function updateCreditModeUI() {
-            const wrap = document.getElementById('creditModeWrap');
-            const cb = document.getElementById('creditModeToggle');
+            const text = document.getElementById('creditModeLabel');
             const hint = document.getElementById('creditModeHint');
             const label = document.getElementById('amountLabel');
             const isDelivery = scanMode === 'delivery';
-            if (isDelivery && cb) cb.checked = false;
-            if (wrap) wrap.classList.toggle('hidden', isDelivery);
-            const on = Boolean(cb && cb.checked) && !isDelivery;
-            if (hint) hint.innerText = on ? 'הסכום יישמר כזיכוי (סכום שלילי). אין צורך להזין מינוס.' : '';
-            if (label && !isDelivery) {
-                label.innerText = on ? 'סכום הזיכוי (₪) - כפי שמופיע במסמך:' : (scanMode === 'income' ? 'סכום החשבונית (₪):' : 'סכום לתשלום (₪):');
-            }
+            const on = isCreditModeOn();
+            if (text) text.textContent = isDelivery ? 'זיכוי / החזרה (תעודת משלוח)' : 'חשבונית זיכוי - מזינים את הסכום החיובי כפי שמופיע במסמך';
+            if (hint) hint.innerText = !on ? '' : isDelivery
+                ? 'הזן את הסכום בלי מינוס, אם הוא מופיע בתעודה. הכמויות יקוזזו בהתאמת תעודות המשלוח.'
+                : 'הסכום יישמר כזיכוי (סכום שלילי). אין צורך להזין מינוס.';
+            if (label) label.innerText = isDelivery
+                ? (on ? 'סכום הזיכוי (₪) - אם מופיע:' : 'סכום התעודה (₪) - אם מופיע:')
+                : (on ? 'סכום הזיכוי (₪) - כפי שמופיע במסמך:' : (scanMode === 'income' ? 'סכום החשבונית (₪):' : 'סכום לתשלום (₪):'));
         }
+
         window.onCreditModeChange = function() {
             const cb = document.getElementById('creditModeToggle');
             const input = document.getElementById('invoiceAmountInput');
@@ -59,6 +60,7 @@
                 if (Number.isFinite(v) && v < 0) input.value = String(Math.abs(v));
             }
             updateCreditModeUI();
+            if (scanMode === 'delivery') refreshPriceAlerts(false);
         };
         function warnInvalidInvoiceAmount() {
             const input = document.getElementById('invoiceAmountInput');
@@ -1553,6 +1555,10 @@
             if (typeSel) typeSel.value = isDelivery ? 'delivery' : (isIncome ? 'income' : 'invoice');
             const numberLabelEl = document.getElementById('numberLabel');
             const amountLabelEl = document.getElementById('amountLabel');
+            const dateLabel = document.getElementById('invoiceDateLabel');
+            const itemLabel = document.getElementById('invoiceItemsLabel');
+            if (dateLabel) dateLabel.textContent = isDelivery ? 'תאריך התעודה:' : 'תאריך החשבונית:';
+            if (itemLabel) itemLabel.textContent = isDelivery ? 'פריטים שזוהו בתעודה:' : 'פרטים שזוהו בחשבונית:';
             const paymentGroupEl = document.getElementById('paymentGroup');
             const supplierLabelEl = document.getElementById('supplierLabel');
             const formTitle = document.getElementById('confirmFormTitle');
@@ -1847,7 +1853,7 @@
             const supplier = supplierEl ? supplierEl.value : '';
             if (!supplier || supplier === '__other__' || recognizedItemsList.length === 0) return;
             const amount = readEffectiveInvoiceAmount();
-            if (amount < 0) return; // זיכוי/החזרה - לא בודקים עליית מחיר
+            if (amount < 0 || (scanMode === 'delivery' && isCreditModeOn())) return; // זיכוי/החזרה
             const date = (document.getElementById('invoiceDateInput').value || '').trim();
 
             let res;
@@ -1857,7 +1863,7 @@
                 console.warn("בדיקת שינויי מחיר נכשלה:", e);
                 return;
             }
-            if (supplierEl.value !== supplier) return; // הספק הוחלף בזמן הבדיקה
+            if (supplierEl.value !== supplier || (scanMode === 'delivery' && (isCreditModeOn() || readEffectiveInvoiceAmount() < 0))) return;
             currentPriceChanges = res;
             if (res.ups.length === 0 && res.downs.length === 0) return;
 
@@ -1941,13 +1947,17 @@
             const notes = document.getElementById('invoiceNotesInput').value.trim();
             const items = recognizedItemsList;
 
-            let amount = readInvoiceAmount();
+            const returnMode = isCreditModeOn();
+            let amount = readEffectiveInvoiceAmount();
             if (!Number.isFinite(amount) && document.getElementById('invoiceAmountInput').value.trim()) return warnInvalidInvoiceAmount();
             if (isNaN(amount)) {
                 const sum = items.reduce((t, it) => t + (Number(it.price) || 0), 0);
-                amount = sum > 0 ? round2(sum) : 0;
-                if (amount === 0 && !await appConfirm("לא הוזן סכום לתעודה ולא זוהו מחירי פריטים.\nלשמור תעודה ללא סכום? (היא לא תיכלל בסכום ההתאמה לחשבונית)")) return;
+                amount = !returnMode && sum > 0 ? round2(sum) : 0;
+                if (amount === 0 && !await appConfirm(returnMode
+                    ? 'לשמור החזרה ללא סכום? הכמויות יקוזזו לפי הפריטים שנקלטו, בלי קיזוז כספי בסכום התעודות.'
+                    : 'לא הוזן סכום לתעודה ולא זוהו מחירי פריטים.\nלשמור תעודה ללא סכום? (היא לא תיכלל בסכום ההתאמה לחשבונית)')) return;
             }
+            const deliveryReturn = returnMode || amount < 0;
 
             const selectedMonth = getSelectedInvoiceMonth();
             const monthKey = noteDate ? noteDate.slice(0, 7) : selectedMonth;
@@ -1977,18 +1987,19 @@
                 await scanPreviewPromise;   // ממתין שהתמונה תתאים לעמודים שסומנו
                 applySplitSaveIdentity(noteNumber, supplier, 'delivery');
                 const noteId = docIdForSave();
-                const data = { id: noteId, docType: 'delivery_note', supplier, invoiceNumber: noteNumber, invoiceDate: noteDate, amount, notes, monthKey, items, handwrittenNotes: keptHandwrittenNotes() };
+                const data = { id: noteId, docType: 'delivery_note', supplier, invoiceNumber: noteNumber, invoiceDate: noteDate, amount, notes, monthKey, items, deliveryReturn, handwrittenNotes: keptHandwrittenNotes() };
                 if (pendingInboxItem) data.source = pendingInboxItem.source || 'email';
                 const printInput = document.getElementById('invoicePrintStatus');
                 if (printInput) data.printStatus = printInput.value;
                 if (!isUpdate) {
                     data.createdAt = Date.now();
                     if (recognizedImageBase64) data.pageCount = recognizedPageCount;
-                    if (amount >= 0) {
+                    if (!deliveryReturn) {
                         try { data.priceAlerts = (await computePriceChanges(supplier, items, noteDate)).ups; } catch (e) { /* לא קריטי */ }
                     }
                 } else {
                     data.updatedAt = Date.now();
+                    if (deliveryReturn) data.priceAlerts = deleteField();
                 }
 
                 if (recognizedImageBase64) {
@@ -2024,7 +2035,7 @@
                 rememberStandaloneSplitSave(noteId,{number:noteNumber,supplier,kind:'תעודת משלוח'});
                 if (navigator.onLine !== false) await learnSupplierAlias(supplier, supplierFeedback);
                 await learnCorrectionExample(learningRawAtSave,{docType:learningTypeChanged?'delivery_note':'',invoiceDate:learningDateChanged?noteDate:''},'delivery',noteId);
-                if (!isUpdate && amount >= 0) {
+                if (!isUpdate && !deliveryReturn) {
                     try { await updatePriceBook(supplier, items, noteDate, 'delivery_note'); } catch (e) { console.warn("עדכון מחירון נכשל:", e); }
                 }
 
@@ -2097,11 +2108,12 @@
                 tbody.innerHTML = notes.map(n => {
                     const amt = Number(n.amount) || 0;
                     const itemsCount = Array.isArray(n.items) ? n.items.length : 0;
+                    const isReturn = isDeliveryReturn(n);
                     return `
-                        <tr class="${amt < 0 ? 'credit-row' : ''}">
+                        <tr class="${isReturn ? 'credit-row' : ''}">
                             <td>${esc(n.supplier)}</td>
                             <td>${esc(n.invoiceNumber || '-')}${n.invoiceDate ? `<br><span style="font-size:0.8em; color:#777;">${esc(n.invoiceDate.split('-').reverse().join('/'))}</span>` : ''}</td>
-                            <td class="${amt < 0 ? 'credit-badge' : ''}">${amt !== 0 ? amt.toFixed(2) + ' ₪' : '-'}</td>
+                            <td class="${isReturn ? 'credit-badge' : ''}">${amt !== 0 ? `<bdi dir="ltr">${amt.toFixed(2)}</bdi> ₪` : '-'}${isReturn ? '<br><small>זיכוי / החזרה</small>' : ''}</td>
                             <td>${itemsCount > 0 ? itemsCount + ' פריטים' : '-'}${handwrittenBadgeHtml(n)}</td>
                             <td style="white-space:nowrap;">
                                 ${n.imageUrl ? `<button class="view-img-btn" data-url="${esc(n.imageUrl)}" onclick="openImageViewer(this.dataset.url)">📷 תמונה</button>` : ''}
@@ -2122,18 +2134,25 @@
             renderDeliveryMatch();
         }
 
+        // Older returns stored just a negative amount, without an explicit flag.
+        function isDeliveryReturn(note) {
+            return note.docType === 'delivery_note' && (note.deliveryReturn === true || Number(note.amount) < 0);
+        }
+
         function aggregateItemsByKey(docs) {
-            const map = {};
+            const map = Object.create(null);
             docs.forEach(d => {
                 if (!Array.isArray(d.items)) return;
+                const direction = isDeliveryReturn(d) ? -1 : 1;
                 d.items.forEach(it => {
-                    const key = normalizeItemKey(it.name);
+                    const key = normalizeItemKey(it?.name);
                     if (!key) return;
-                    const qty = Math.abs(Number(it.quantity)) || 1;
+                    const q = it.quantity == null || String(it.quantity).trim() === '' ? NaN : Number(it.quantity);
+                    const qty = Number.isFinite(q) ? Math.abs(q) : (direction < 0 ? 0 : 1);
                     const price = Math.abs(Number(it.price)) || 0;
                     if (!map[key]) map[key] = { name: String(it.name), qty: 0, total: 0 };
-                    map[key].qty += qty;
-                    map[key].total += price;
+                    map[key].qty += direction * qty;
+                    map[key].total += direction * price;
                 });
             });
             return map;
@@ -2153,6 +2172,8 @@
             const notes = monthlyNotes.filter(n => n.supplier === supplier);
             const notesTotal = round2(notes.reduce((t, n) => t + (Number(n.amount) || 0), 0));
             const noAmountCount = notes.filter(n => !(Math.abs(Number(n.amount)) > 0)).length;
+            const returnsWithIncompleteItems = notes.some(n => isDeliveryReturn(n) && (!Array.isArray(n.items) || !n.items.length || n.items.some(it =>
+                !normalizeItemKey(it?.name) || it.quantity == null || String(it.quantity).trim() === '' || !Number.isFinite(Number(it.quantity)))));
             const invoices = monthlyInvoices.filter(i => i.supplier === supplier && (Number(i.amount) || 0) > 0);
 
             const box = (bg, border, color, html) => `<div style="background:${bg}; border:1px solid ${border}; color:${color}; border-radius:8px; padding:8px; margin-top:8px; font-size:0.85em; text-align:right;">${html}</div>`;
@@ -2190,6 +2211,7 @@
 
             const warnings = [];
             if (noAmountCount > 0) warnings.push(`${noAmountCount} תעודות ללא סכום לא נספרו בסיכום - בדוק אותן ידנית.`);
+            if (returnsWithIncompleteItems) warnings.push('לא בכל ההחזרות נקלטו שמות וכמויות של הפריטים. יש לבדוק מול התעודות.');
             const numCount = {};
             notes.forEach(n => { const k = String(n.invoiceNumber || '').trim(); if (k) numCount[k] = (numCount[k] || 0) + 1; });
             const dupNums = Object.keys(numCount).filter(k => numCount[k] > 1);
@@ -2209,7 +2231,10 @@
                 const fq = q => String(Math.round(q * 1000) / 1000);
                 new Set([...Object.keys(nMap), ...Object.keys(iMap)]).forEach(k => {
                     const n = nMap[k], i = iMap[k];
-                    if (n && !i) { diffs.push(`<b>${esc(n.name)}</b> - קיים בתעודות בלבד (כמות ${fq(n.qty)})`); return; }
+                    if (n && !i) {
+                        if (Math.abs(n.qty) > 0.001 || Math.abs(n.total) >= 0.005) diffs.push(`<b>${esc(n.name)}</b> - קיים בתעודות בלבד (כמות ${fq(n.qty)}, סכום ${n.total.toFixed(2)} ₪)`);
+                        return;
+                    }
                     if (i && !n) { diffs.push(`<b>${esc(i.name)}</b> - קיים בחשבונית בלבד (כמות ${fq(i.qty)})`); return; }
                     if (Math.abs(n.qty - i.qty) > 0.001) diffs.push(`<b>${esc(n.name)}</b> - כמות: ${fq(n.qty)} בתעודות, ${fq(i.qty)} בחשבונית`);
                     const nu = n.qty ? n.total / n.qty : 0, iu = i.qty ? i.total / i.qty : 0;
@@ -2219,7 +2244,7 @@
                     }
                 });
                 if (diffs.length === 0) {
-                    itemsHtml = box('#eaf7ee', '#c3e6cb', '#1e7e34', '✅ גם הפריטים, הכמויות והמחירים תואמים.');
+                    if (!returnsWithIncompleteItems) itemsHtml = box('#eaf7ee', '#c3e6cb', '#1e7e34', '✅ גם הפריטים, הכמויות והמחירים תואמים.');
                 } else {
                     itemsHtml = box('#fff3cd', '#ffeeba', '#856404',
                         `<b>הבדלים ברמת פריט (${diffs.length}):</b><br>` + diffs.slice(0, 40).map(d => '• ' + d).join('<br>')
@@ -3997,7 +4022,7 @@
                 if (dateInput) dateInput.value = existingInvoice.invoiceDate || '';
                 const existingAmountNum = Number(existingInvoice.amount);
                 const existingIsCredit = Number.isFinite(existingAmountNum) && existingAmountNum < 0;
-                setCreditMode(existingIsCredit);
+                setCreditMode(existingIsCredit || (isDeliveryMode && isDeliveryReturn(existingInvoice)));
                 amountInput.value = existingIsCredit ? String(Math.abs(existingAmountNum)) : (existingInvoice.amount ?? '');
                 paymentInput.value = existingInvoice.paymentMethod ?? '';
                 notesInput.value = (existingInvoice.notes === 'חשבונית זיכוי') ? '' : (existingInvoice.notes ?? '');
@@ -4305,6 +4330,7 @@
                     id: invoiceId, docType: isIncome ? 'income' : 'invoice', supplier, invoiceNumber, invoiceDate, amount, paymentMethod, notes, monthKey,
                     items: recognizedItemsList, handwrittenNotes: keptHandwrittenNotes()
                 };
+                if (editingInvoiceId && editingOriginalKind === 'delivery') invData.deliveryReturn = deleteField();
                 if (isIncome && editingInvoiceId) {
                     const oldIncome = monthlyIncome.find(r => r.id === editingInvoiceId);
                     if (oldIncome && Object.prototype.hasOwnProperty.call(oldIncome, 'customer')) invData.customer = supplier;

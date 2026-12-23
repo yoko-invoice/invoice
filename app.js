@@ -4980,6 +4980,7 @@
                 }
             });
             const editable = buildReportRows(), core = [], external = [], unresolvedMixed = [];
+            const inlineExternal = new Map();
             let total = 0, commission = 0, hasCommission = false;
             for (const row of editable) {
                 const g = groups.get(row.name), edit = outputOwn(customReportEdits, row.name) ? customReportEdits[row.name] : null;
@@ -5011,9 +5012,17 @@
                 const primary = { name: row.name, amount: active ? ownAmount / 100 : '', method, notes, excluded: manualExcluded, expenseCents: contribution, commissionCents: fee,
                     suppressExport: Boolean(g?.externalCount && !active && !methodEdited && !notesEdited), sourceOnly: false, needsReview };
                 core.push(primary);
+                // Screen presentation only; retain original rows and all output data for Excel and PDF.
+                if (g?.externalCount && !g.eligibleCount && ownAmount === 0 && (!hasManualAmount || Number(edit.amount) === 0)) {
+                    inlineExternal.set(primary, {
+                        amount: outputOwn(edit, 'amount') ? (hasManualAmount ? outputCurrency(outputCents(edit.amount)) : 'ריק') : null,
+                        method: methodEdited ? (outputText(edit.method).trim() ? outputText(edit.method) : 'ריק') : null,
+                        notes: notesEdited ? (outputText(edit.notes).trim() ? outputText(edit.notes) : 'ריק') : null,
+                    });
+                }
                 if (g?.externalCount) external.push({ name: row.name, amount: g.external / 100, method: outputExcludedLabel, notes: g.externalNotes.join(' | '), excluded: true, expenseCents: 0, sourceOnly: true });
             }
-            return { core, external, unresolvedMixed, rows: [...core.filter(r => !r.suppressExport), ...external], total, commission, hasCommission, monthKey: monthlyOutputReady,
+            return { core, external, unresolvedMixed, inlineExternal, rows: [...core.filter(r => !r.suppressExport), ...external], total, commission, hasCommission, monthKey: monthlyOutputReady,
                 income: monthlyIncome.slice() };
         }
         let monthlyOutputObserver = null;
@@ -5037,10 +5046,67 @@
                 monthlyOutputObserver.observe(table);
             }
         }
+        // Keep saved zero or blank values readable under the external source subtotal.
+        // On screen, reuse its existing editable row as the summary without moving or replacing its controls.
+        const expandedExternalEditRows = new WeakSet();
+        function showExternalSubtotalInSupplierRow(row, source, saved) {
+            if (!row?.querySelector('.rep-name') || row.cells.length !== 4) return false;
+            const fields = Array.from(row.cells).slice(1).map(cell => cell.querySelector('input, textarea'));
+            if (fields.some(field => !field)) return false;
+            const label = document.createElement('button');
+            label.type = 'button';
+            label.dataset.reportOutputOnly = '';
+            label.style.cssText = 'display:block;margin:.25em 0 0;min-height:28px;padding:.15em .25em;color:#294f70;background:#eef5fa;border:1px solid #c7d8e5;border-radius:4px;font-size:.78em;white-space:normal;overflow-wrap:anywhere';
+            row.cells[0].appendChild(label);
+            const markers = [outputCurrency(outputCents(source.amount)), source.method, source.notes].map((text, i) => {
+                const marker = document.createElement(i === 0 ? 'bdi' : 'span');
+                if (i === 0) marker.dir = 'ltr';
+                marker.dataset.reportOutputOnly = '';
+                marker.style.cssText = 'display:block;color:#334155;white-space:normal;overflow-wrap:anywhere';
+                marker.textContent = text;
+                row.cells[i + 1].insertBefore(marker, fields[i]);
+                return marker;
+            });
+            const savedLabels = ['סכום ידני שמור', 'אמצעי תשלום שמור', 'הערה שמורה'];
+            [saved.amount, saved.method, saved.notes].forEach((text, i) => {
+                if (text === null) return;
+                const subline = document.createElement('span');
+                subline.dataset.reportOutputOnly = '';
+                subline.style.cssText = 'display:block;border-top:1px solid #dce4ed;padding-top:.2em;margin-top:.25em;color:#41506a;font-size:.82em;white-space:normal;overflow-wrap:anywhere';
+                subline.textContent = savedLabels[i] + ': ';
+                const value = document.createElement('bdi');
+                value.textContent = text;
+                subline.appendChild(value);
+                row.cells[i + 1].insertBefore(subline, fields[i]);
+                markers.push(subline);
+            });
+            const setOpen = open => {
+                if (open) expandedExternalEditRows.add(row);
+                else expandedExternalEditRows.delete(row);
+                label.textContent = open ? 'חזרה לתצוגה' : 'עריכת שורת ספק';
+                label.setAttribute('aria-label', label.textContent + ': ' + source.name);
+                markers.forEach(marker => { marker.style.display = open ? 'none' : 'block'; });
+                label.setAttribute('aria-expanded', String(open));
+                fields.forEach(field => {
+                    field.dataset.reportInlineField = '';
+                    if (open) {
+                        field.style.removeProperty('display');
+                        if (field.tagName === 'TEXTAREA') window.autoGrowReportCell(field);
+                    } else field.style.setProperty('display', 'none');
+                });
+            };
+            setOpen(expandedExternalEditRows.has(row));
+            label.addEventListener('click', () => setOpen(!expandedExternalEditRows.has(row)));
+            return true;
+        }
         function paintMonthlyReportOutput() {
             const body = document.getElementById('editableReportTableBody');
             if (!body) return;
             body.querySelectorAll('[data-report-output-only]').forEach(n => n.remove());
+            body.querySelectorAll('[data-report-inline-field]').forEach(field => {
+                field.style.removeProperty('display');
+                delete field.dataset.reportInlineField;
+            });
             document.getElementById('mixedMonthlyExportNotice')?.remove();
             keepReportTextareasVisible(body);
             const model = monthlyReportOutput();
@@ -5060,15 +5126,37 @@
             if (commCell) commCell.innerText = outputCurrency(model.total);
             if (label) label.innerText = model.hasCommission ? 'סה"כ ללא עמלה' : 'סה"כ לתשלום נטו';
             const originalRows = Array.from(body.rows);
+            // Merge only a zero/blank row sourced exclusively from external invoices. Actual duplicates,
+            // suppliers with regular invoices (even when net-zero), and nonzero manual amounts are untouched.
+            // A save can rebuild the editable grid in a different order from the output model.
+            const rowsByName = new Map(), inlineByName = new Map(), mergedNames = new Set();
+            originalRows.forEach(row => {
+                const name = row.querySelector('.rep-name')?.textContent;
+                if (name !== undefined) rowsByName.set(name, rowsByName.has(name) ? null : row);
+            });
+            model.core.forEach(r => {
+                const saved = model.inlineExternal.get(r), row = rowsByName.get(r.name);
+                inlineByName.set(r.name, inlineByName.has(r.name) || !saved || !row ? null : { row, saved });
+            });
+            model.external.forEach(r => {
+                const entry = inlineByName.get(r.name);
+                if (entry && showExternalSubtotalInSupplierRow(entry.row, r, entry.saved)) {
+                    mergedNames.add(r.name);
+                }
+            });
             model.core.forEach((r, i) => {
-                if ((!r.excluded && !r.needsReview) || !originalRows[i]?.querySelector('.rep-name')) return;
+                if (mergedNames.has(r.name) || (!r.excluded && !r.needsReview)) return;
+                const row = rowsByName.get(r.name) || (originalRows[i]?.querySelector('.rep-name')?.textContent === r.name ? originalRows[i] : null);
+                if (!row) return;
                 const badge = document.createElement('small');
                 badge.dataset.reportOutputOnly = '';
                 badge.style.cssText = 'display:block;font-weight:normal;color:#5b6672;overflow-wrap:anywhere';
                 badge.textContent = r.needsReview ? 'סכום ידני בשורה מעורבת · ייצוא סופי בהמתנה' : 'לא נספר בסכום';
-                originalRows[i].cells[0].appendChild(badge);
+                row.cells[0].appendChild(badge);
             });
             model.external.forEach(r => {
+                const entry = inlineByName.get(r.name);
+                if (entry && mergedNames.has(r.name)) return;
                 const tr = document.createElement('tr');
                 tr.dataset.reportOutputOnly = '';
                 tr.dataset.reportExternalSource = '';

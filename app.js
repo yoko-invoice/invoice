@@ -4468,9 +4468,57 @@
 
         // שומר את עריכות הדוח הידניות ב-Firestore כדי שלא יאבדו ברענון דף (best-effort, לא חוסם את הממשק)
         async function persistReportEdits(monthKey) {
+            const state = reportWriteState(monthKey);
+            const id = ++state.latest;
+            state.activity++;
+            state.pending.add(id);
+            const fingerprint = reportEditsFingerprint(customReportEdits);
             try {
                 await setDoc(getReportEditsDoc(monthKey), { edits: customReportEdits });
-            } catch (e) { console.warn("שמירת עריכות הדוח נכשלה:", e); }
+                if (id === state.latest) state.confirmed = fingerprint;
+            } catch (e) {
+                state.rejected = true;
+                console.warn("שמירת עריכות הדוח נכשלה:", e);
+            } finally {
+                state.pending.delete(id);
+                state.activity++;
+            }
+        }
+
+        // A final file represents the displayed month only after its inputs and this tab's edits are confirmed.
+        // The existing setDoc payload, document ID and overwrite behavior are unchanged.
+        let monthlyInvoiceServerMonth = '';
+        const reportSaveObserved = new Map();
+        function reportWriteState(monthKey) {
+            if (!reportSaveObserved.has(monthKey)) reportSaveObserved.set(monthKey, { latest: 0, activity: 0, pending: new Set(), confirmed: null, rejected: false });
+            return reportSaveObserved.get(monthKey);
+        }
+        function reportEditsFingerprint(edits) {
+            try { return JSON.stringify(edits) ?? null; } catch (e) { return null; }
+        }
+        function remoteReportSnapshot(snapshot) {
+            return snapshot?.metadata?.fromCache === false && snapshot.metadata.hasPendingWrites === false;
+        }
+        function finalMonthlyReportOutput() {
+            const model = monthlyReportOutput();
+            if (!model) {
+                alert('הדוח לחודש שנבחר עדיין לא נטען. נסה שוב לאחר הטעינה.');
+                return null;
+            }
+            const state = reportWriteState(model.monthKey);
+            if (navigator.onLine === false || state.pending.size) {
+                alert('הדוח לא יוצא כקובץ סופי: יש להמתין לחיבור ולאישור שהעריכות נשמרו.');
+                return null;
+            }
+            if (state.rejected) {
+                alert('לא הופק קובץ סופי: שמירת עריכת הדוח נכשלה. בדוק את העריכות וטען את החודש מחדש לפני ייצוא.');
+                return null;
+            }
+            if (monthlyInvoiceServerMonth !== model.monthKey || state.confirmed === null || state.confirmed !== reportEditsFingerprint(customReportEdits)) {
+                alert('לא הופק קובץ סופי: נתוני הדוח לא אומתו מול השרת. טען את החודש מחדש ונסה שוב.');
+                return null;
+            }
+            return model;
         }
 
         // מציג רק את 10 החשבוניות הראשונות (לפי ספק) כדי לקצר את הגלילה; כפתור "הצג הכול" פותח את השאר
@@ -4589,6 +4637,13 @@
 
         window.loadInvoicesForMonth = async function() {
             const monthKey = getSelectedInvoiceMonth();
+            const outputEpoch = ++monthlyOutputEpoch;
+            monthlyOutputReady = '';
+            monthlyInvoiceServerMonth = '';
+            const outputWriteState = reportWriteState(monthKey);
+            const outputLoadActivity = outputWriteState.activity;
+            outputWriteState.confirmed = null;
+            queueMonthlyReportOutput();
             if (invoicesShownMonth !== monthKey) { invoicesShown = 10; invoicesShownMonth = monthKey; }
             const tbody = document.getElementById('invoicesTableBody');
             tbody.innerHTML = '<tr><td colspan="7" style="color:#888;">טוען נתונים...</td></tr>';
@@ -4596,6 +4651,8 @@
             try {
                 const q = query(getInvoicesCollection(), where("monthKey", "==", monthKey));
                 const snap = await getDocs(q);
+                if (outputEpoch !== monthlyOutputEpoch) return;
+                if (remoteReportSnapshot(snap)) monthlyInvoiceServerMonth = monthKey;
                 monthlyInvoices = [];
                 monthlyNotes = [];
                 monthlyIncome = [];
@@ -4611,9 +4668,16 @@
 
                 try {
                     const editsSnap = await getDoc(getReportEditsDoc(monthKey));
+                    if (outputEpoch !== monthlyOutputEpoch) return;
                     customReportEdits = (editsSnap.exists() && editsSnap.data().edits) ? editsSnap.data().edits : {};
+                    monthlyOutputReady = monthKey;
+                    if (remoteReportSnapshot(editsSnap) && !outputWriteState.pending.size && outputWriteState.activity === outputLoadActivity) {
+                        outputWriteState.confirmed = reportEditsFingerprint(customReportEdits);
+                        outputWriteState.rejected = false;
+                    }
                 } catch (e) { /* אם הטעינה נכשלת, ממשיכים עם עריכות ריקות */ }
 
+                if (outputEpoch !== monthlyOutputEpoch) return;
                 populateSupplierSummaryOptions();
                 renderEditableReportTable();
                 renderPriceAlertsCard();
@@ -4627,6 +4691,7 @@
 
                 renderInvoicesRows();
             } catch(e) {
+                if (outputEpoch !== monthlyOutputEpoch) return;
                 console.error('loadInvoicesForMonth failed:', e);
                 tbody.innerHTML = '<tr><td colspan="7" style="color:red;">שגיאה בטעינת החשבוניות.<br><span style="font-size:0.8em; direction:ltr; display:block;">' + esc((e && (e.code || e.name)) || '') + ' ' + esc((e && e.message) || '') + '</span></td></tr>';
             }
@@ -4657,6 +4722,7 @@
         }
 
         function renderEditableReportTable() {
+            queueMonthlyReportOutput();
             const reportTbody = document.getElementById('editableReportTableBody');
             const totalCell = document.getElementById('editableReportTotalCell');
             if (!reportTbody) return;
@@ -4862,6 +4928,186 @@
             return { rows, total, commission, hasCommission, totalWithoutCommission: total - commission, totalWithCommission: total };
         }
 
+        // Monthly report presentation only. Legacy inputs, ordering and writers still use buildReportRows().
+        let monthlyOutputEpoch = 0, monthlyOutputReady = '';
+        const outputOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj || {}, key);
+        const outputText = (x) => String(x ?? '');
+        const outputCents = (x) => {
+            const n = Number(x);
+            if (!Number.isFinite(n)) return 0;
+            return Math.sign(n) * Math.round((Math.abs(n) + Number.EPSILON) * 100);
+        };
+        const outputCurrency = (cents) => `${(cents / 100).toLocaleString('he-IL', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₪`;
+        const outputIsCommission = x => outputText(x).includes('עמלה');
+        const outputExcludedLabel = 'חיצוני מחשבוניות · לא נספר';
+        // On mixed-source rows, only a single recognized value entered on the report is unambiguous.
+        // The selector is read only for its existing accepted labels; it is not modified.
+        function explicitMixedReportMethod(method) {
+            const label = outputText(method).trim();
+            if (!label) return false;
+            const options = document.getElementById('invoicePaymentMethodInput')?.options || [];
+            return Array.from(options).some(o => !o.hasAttribute('data-extra') && o.value && o.value !== 'הכנסה' &&
+                (o.value === label || payLabel(o.value) === label));
+        }
+        function mixedReportExplanation(names) {
+            const who = names.map(n => '״' + n + '״').join(', ');
+            return 'נדרשת בחירה לפני ייצוא סופי. ספקים לבדיקה: ' + who + '. ' +
+                'בשורות האלה הוזן סכום ידני אחד, אבל החשבוניות כוללות סוגי תשלום שונים. אי אפשר לדעת מה מתוך הסכום רגיל, עמלה או חיצוני. ' +
+                'אם הסכום באמת משלב סוגים, אין צורך לסווג אותו. לחיצה על ייצוא תפתח תצוגה מקדימה של קובץ לפי החשבוניות במקום הסכום הידני. אפשר לבטל בלי להפיק קובץ. השורות והסכומים לא שונו.';
+        }
+        function monthlyReportOutput(sourceOnlyFor = null) {
+            if (!appUnlocked || monthlyOutputReady !== getSelectedInvoiceMonth()) return null;
+            const groups = new Map();
+            monthlyInvoices.forEach(inv => {
+                if (!inv || inv.docType === 'income' || inv.docType === 'delivery_note' || !inv.supplier) return;
+                let g = groups.get(inv.supplier);
+                if (!g) {
+                    g = { eligible: 0, commission: 0, eligibleCount: 0, commissionCount: 0, external: 0, externalCount: 0, externalNotes: [], eligibleNotes: [], methods: new Set() };
+                    groups.set(inv.supplier, g);
+                }
+                const cents = outputCents(inv.amount);
+                const note = inv.notes && inv.notes !== 'חשבונית זיכוי' ? inv.notes : '';
+                if (isExternalPayment(inv.paymentMethod)) {
+                    g.external += cents;
+                    g.externalCount++;
+                    if (note) g.externalNotes.push(note);
+                } else {
+                    g.eligible += cents;
+                    g.eligibleCount++;
+                    if (inv.paymentMethod) g.methods.add(payLabel(inv.paymentMethod));
+                    if (note) g.eligibleNotes.push(note);
+                    if (outputIsCommission(inv.paymentMethod)) { g.commission += cents; g.commissionCount++; }
+                }
+            });
+            const editable = buildReportRows(), core = [], external = [], unresolvedMixed = [];
+            let total = 0, commission = 0, hasCommission = false;
+            for (const row of editable) {
+                const g = groups.get(row.name), edit = outputOwn(customReportEdits, row.name) ? customReportEdits[row.name] : null;
+                const hasManualAmount = outputOwn(edit, 'amount') && edit.amount !== null && edit.amount !== '' && edit.amount !== undefined;
+                const useInvoiceSource = Boolean(sourceOnlyFor?.has(row.name));
+                const amountEdited = !useInvoiceSource && hasManualAmount;
+                const methodEdited = !useInvoiceSource && outputOwn(edit, 'method');
+                const notesEdited = outputOwn(edit, 'notes');
+                const mixedSources = Boolean(g && ((g.commissionCount > 0 && g.eligibleCount > g.commissionCount) ||
+                    (g.externalCount > 0 && g.eligibleCount > 0)));
+                const needsReview = amountEdited && mixedSources && !(methodEdited && explicitMixedReportMethod(edit.method));
+                if (needsReview) unresolvedMixed.push(row.name);
+                const manualExcluded = methodEdited && isExternalPayment(edit.method);
+                const ownAmount = amountEdited ? outputCents(edit.amount) : (g?.eligible || 0);
+                const active = amountEdited || Boolean(g?.eligibleCount);
+                const method = methodEdited ? outputText(edit.method) : (g ? [...g.methods].join(', ') : '');
+                const baseNotes = notesEdited ? outputText(edit.notes) : (g ? g.eligibleNotes.join(' | ') : row.notes);
+                const notes = useInvoiceSource
+                    ? [`סכום לפי החשבוניות. סכום ידני שלא נכלל: ${outputCurrency(outputCents(edit.amount))}.`, baseNotes].filter(Boolean).join(' ')
+                    : baseNotes;
+                const contribution = manualExcluded ? 0 : ownAmount;
+                const commissionApplicable = active && !manualExcluded && (methodEdited ? outputIsCommission(method) : Boolean(g?.commissionCount));
+                // Without an edited amount or method, preserve accounting of the underlying commission invoices.
+                // An override that affects a row keeps the legacy row-level commission interpretation.
+                const fee = commissionApplicable ? (methodEdited || amountEdited ? ownAmount : g.commission) : 0;
+                total += contribution;
+                commission += fee;
+                hasCommission ||= commissionApplicable;
+                const primary = { name: row.name, amount: active ? ownAmount / 100 : '', method, notes, excluded: manualExcluded, expenseCents: contribution, commissionCents: fee,
+                    suppressExport: Boolean(g?.externalCount && !active && !methodEdited && !notesEdited), sourceOnly: false, needsReview };
+                core.push(primary);
+                if (g?.externalCount) external.push({ name: row.name, amount: g.external / 100, method: outputExcludedLabel, notes: g.externalNotes.join(' | '), excluded: true, expenseCents: 0, sourceOnly: true });
+            }
+            return { core, external, unresolvedMixed, rows: [...core.filter(r => !r.suppressExport), ...external], total, commission, hasCommission, monthKey: monthlyOutputReady,
+                income: monthlyIncome.slice() };
+        }
+        let monthlyOutputObserver = null;
+        function keepReportTextareasVisible(body) {
+            const table = body.closest('table');
+            const measure = () => {
+                for (const field of body.querySelectorAll('textarea')) {
+                    field.style.minHeight = '1.65em';
+                    if (table?.offsetWidth) window.autoGrowReportCell(field);
+                }
+            };
+            measure();
+            if (!monthlyOutputObserver && table && typeof ResizeObserver === 'function') {
+                let width = table.offsetWidth;
+                monthlyOutputObserver = new ResizeObserver(() => {
+                    const nextWidth = table.offsetWidth;
+                    if (nextWidth === width) return;
+                    width = nextWidth;
+                    if (nextWidth) measure();
+                });
+                monthlyOutputObserver.observe(table);
+            }
+        }
+        function paintMonthlyReportOutput() {
+            const body = document.getElementById('editableReportTableBody');
+            if (!body) return;
+            body.querySelectorAll('[data-report-output-only]').forEach(n => n.remove());
+            document.getElementById('mixedMonthlyExportNotice')?.remove();
+            keepReportTextareasVisible(body);
+            const model = monthlyReportOutput();
+            const totalCell = document.getElementById('editableReportTotalCell');
+            const commCell = document.getElementById('editableReportTotalWithCommCell');
+            const commRow = document.getElementById('editableReportCommRow');
+            const label = document.getElementById('editableReportTotalLabel');
+            if (!model) {
+                if (totalCell) totalCell.innerText = 'ממתין לנתוני הדוח';
+                if (commRow) commRow.style.display = 'none';
+                if (commCell) commCell.textContent = '';
+                if (label) label.innerText = 'סה"כ לתשלום נטו';
+                return;
+            }
+            if (totalCell) totalCell.innerText = outputCurrency(model.total - model.commission);
+            if (commRow) commRow.style.display = model.hasCommission ? '' : 'none';
+            if (commCell) commCell.innerText = outputCurrency(model.total);
+            if (label) label.innerText = model.hasCommission ? 'סה"כ ללא עמלה' : 'סה"כ לתשלום נטו';
+            const originalRows = Array.from(body.rows);
+            model.core.forEach((r, i) => {
+                if ((!r.excluded && !r.needsReview) || !originalRows[i]?.querySelector('.rep-name')) return;
+                const badge = document.createElement('small');
+                badge.dataset.reportOutputOnly = '';
+                badge.style.cssText = 'display:block;font-weight:normal;color:#5b6672;overflow-wrap:anywhere';
+                badge.textContent = r.needsReview ? 'סכום ידני בשורה מעורבת · ייצוא סופי בהמתנה' : 'לא נספר בסכום';
+                originalRows[i].cells[0].appendChild(badge);
+            });
+            model.external.forEach(r => {
+                const tr = document.createElement('tr');
+                tr.dataset.reportOutputOnly = '';
+                tr.dataset.reportExternalSource = '';
+                tr.style.cssText = 'background:#f4f6f8;color:#334155';
+                for (const text of [r.name, outputCurrency(outputCents(r.amount)), r.method, r.notes]) {
+                    const td = document.createElement('td');
+                    td.style.cssText = 'white-space:normal;overflow-wrap:anywhere';
+                    td.textContent = text;
+                    tr.appendChild(td);
+                }
+                body.appendChild(tr);
+            });
+            if (model.unresolvedMixed.length) {
+                const actions = document.querySelector('[onclick="exportInvoicesToExcel()"]')?.parentElement;
+                const notice = document.createElement('p');
+                notice.id = 'mixedMonthlyExportNotice';
+                notice.setAttribute('role', 'status');
+                notice.style.cssText = 'color:#732e11;background:#fff7ed;border:1px solid #bd7437;border-radius:6px;padding:8px;line-height:1.5;overflow-wrap:anywhere';
+                notice.textContent = mixedReportExplanation(model.unresolvedMixed);
+                actions?.before(notice);
+            }
+            // Repaint a previously chosen supplier without touching the picker or product data.
+            if (document.getElementById('supplierSummarySelect')?.value) window.renderSupplierSummary();
+        }
+        let monthlyReportPaintQueued = false;
+        function queueMonthlyReportOutput() {
+            if (monthlyReportPaintQueued) return;
+            monthlyReportPaintQueued = true;
+            queueMicrotask(() => {
+                monthlyReportPaintQueued = false;
+                // An optional presentation failure must not interrupt the unchanged legacy save path.
+                try { paintMonthlyReportOutput(); } catch (e) { console.warn('Monthly report presentation unavailable', e); }
+            });
+        }
+        function reportOutputMethod(row) {
+            if (row.sourceOnly) return row.method;
+            return row.excluded ? `${row.method || 'חיצוני'} · לא נספר` : row.method;
+        }
+
         function populateSupplierSummaryOptions() {
             const selectEl = document.getElementById('supplierSummarySelect');
             if (!selectEl) return;
@@ -4919,6 +5165,8 @@
                 }
             });
 
+            const reportModel = monthlyReportOutput();
+            const projectedExpense = reportModel?.core.find(r => r.name === selectedSupplier)?.expenseCents;
             const itemsList = Object.keys(itemMap);
             let itemsHtml = '';
 
@@ -4936,7 +5184,7 @@
             displayEl.innerHTML = `
                 <h4 style="margin:0 0 6px 0; color:#1877f2;">סיכום ספציפי: ${esc(selectedSupplier)}</h4>
                 <div style="font-size:0.9em; font-weight:bold; margin-bottom:8px;">
-                    מספר חשבוניות: ${supplierInvoices.length} | סה"כ לתשלום נטו: <span style="color:${totalAmount < 0 ? '#d9534f' : '#27ae60'};">${totalAmount.toFixed(2)} ₪</span>
+                    מספר חשבוניות: ${supplierInvoices.length} | סה"כ לתשלום נטו: <span style="color:${totalAmount < 0 ? '#d9534f' : '#27ae60'};">${projectedExpense === undefined ? `${totalAmount.toFixed(2)} ₪` : esc(outputCurrency(projectedExpense))}</span>
                 </div>
                 <div style="background:white; border:1px solid #e0e0e0; border-radius:6px; padding:8px; max-height:200px; overflow-y:auto;">
                     <div style="font-size:0.8em; font-weight:bold; color:#555; margin-bottom:4px;">פירוט מוצרים מצטבר:</div>
@@ -5306,14 +5554,171 @@
             }
         };
 
+        async function rasterMonthlyA4(template) {
+            const { jsPDF } = window.jspdf;
+            const pdf = new jsPDF('p', 'mm', 'a4');
+            const imageWidth = pdf.internal.pageSize.getWidth() - 16;
+            const maxHeight = pdf.internal.pageSize.getHeight() - 16;
+            const newSection = (table, context, widths) => {
+                if (!context || context.style.display === 'none') return null;
+                const cols = document.createElement('colgroup');
+                widths.forEach(w => { const col = document.createElement('col'); col.style.width = `${w}%`; cols.appendChild(col); });
+                table.prepend(cols);
+                table.style.tableLayout = 'fixed';
+                table.querySelectorAll('th, td').forEach(cell => {
+                    cell.style.textAlign = 'right';
+                    cell.style.overflowWrap = 'anywhere';
+                    cell.style.whiteSpace = 'normal';
+                    cell.style.verticalAlign = 'top';
+                });
+                return { rows: [...table.tBodies[0].rows], footer: [...table.tFoot.rows].filter(r => r.style.display !== 'none') };
+            };
+            const expense = template.querySelector('[data-monthly-expense-table]');
+            const income = template.querySelector('[data-monthly-income-section]');
+            const expenses = newSection(expense, expense, [24, 21, 23, 32]);
+            const earnings = newSection(income.querySelector('table'), income, [36, 22, 21, 21]);
+            const tasks = [];
+            for (const [part, section] of [['expenses', expenses], ['income', earnings]]) {
+                if (!section) continue;
+                section.rows.forEach((row, idx) => tasks.push({ part, row, tail: idx === section.rows.length - 1 ? section.footer : [] }));
+                if (!section.rows.length && section.footer.length) tasks.push({ part, row: null, tail: section.footer });
+            }
+            const pages = [];
+            function freshPage() {
+                const copy = template.cloneNode(true);
+                const expenseTable = copy.querySelector('[data-monthly-expense-table]');
+                const incomeRegion = copy.querySelector('[data-monthly-income-section]');
+                const incomeTable = incomeRegion.querySelector('table');
+                for (const table of [expenseTable, incomeTable]) { table.tBodies[0].replaceChildren(); table.tFoot.replaceChildren(); }
+                expenseTable.style.display = 'none';
+                incomeRegion.style.display = 'none';
+                const count = document.createElement('div');
+                count.style.cssText = 'height:17px;line-height:17px;text-align:center;font-size:12px;color:#555;margin:0 0 7px';
+                count.textContent = 'עמוד 00 מתוך 00';
+                copy.querySelector('[data-monthly-paper-title]').after(count);
+                document.body.appendChild(copy);
+                const page = { copy, expenseTable, incomeTable, incomeRegion, count, entries: 0 };
+                pages.push(page);
+                return page;
+            }
+            const tryAdd = (page, task) => {
+                const table = task.part === 'expenses' ? page.expenseTable : page.incomeTable;
+                const region = task.part === 'expenses' ? page.expenseTable : page.incomeRegion;
+                const showBefore = region.style.display;
+                region.style.display = '';
+                const row = task.row?.cloneNode(true);
+                const tails = task.tail.map(r => r.cloneNode(true));
+                if (row) table.tBodies[0].appendChild(row);
+                table.tFoot.append(...tails);
+                const box = page.copy.getBoundingClientRect();
+                if (box.width > 0 && box.height * imageWidth / box.width <= maxHeight - 1) {
+                    page.entries++;
+                    return true;
+                }
+                row?.remove();
+                tails.forEach(r => r.remove());
+                region.style.display = showBefore;
+                return false;
+            };
+            try {
+                if (document.fonts?.ready) await document.fonts.ready;
+                let page = freshPage();
+                for (const task of tasks) {
+                    if (tryAdd(page, task)) continue;
+                    if (!page.entries) throw new Error('שורה אחת ארוכה מדי להדפסת A4. אפשר לנסות ייצוא לאקסל.');
+                    if (pages.length >= 40) throw new Error('הדוח ארוך מדי להפקת PDF בדפדפן. אפשר לייצא לאקסל.');
+                    page = freshPage();
+                    if (!tryAdd(page, task)) throw new Error('שורה אחת ארוכה מדי להדפסת A4. אפשר לנסות ייצוא לאקסל.');
+                }
+                for (const [idx, p] of pages.entries()) {
+                    p.count.textContent = `עמוד ${idx + 1} מתוך ${pages.length}`;
+                    const canvas = await html2canvas(p.copy, { scale: 2, useCORS: true, logging: false });
+                    if (!canvas?.width || !canvas.height) throw new Error('רנדור העמוד נכשל');
+                    const height = canvas.height * imageWidth / canvas.width;
+                    if (height > maxHeight) throw new Error('עמוד חורג מ־A4. אפשר לייצא לאקסל.');
+                    if (idx) pdf.addPage();
+                    pdf.addImage(canvas.toDataURL('image/jpeg', 0.95), 'JPEG', 8, 8, imageWidth, height);
+                    p.copy.remove();
+                }
+                return pdf;
+            } finally {
+                pages.forEach(p => p.copy.remove());
+            }
+        }
+
+        let monthlySourcePreviewOpen = false;
+        function previewMonthlySourceExport(before, after, format) {
+            return new Promise(resolve => {
+                const d = document.createElement('dialog');
+                d.id = 'monthlyInvoiceSourcePreview';
+                d.dir = 'rtl';
+                d.setAttribute('aria-labelledby', 'monthlyInvoiceSourcePreviewTitle');
+                d.style.cssText = 'width:min(92vw,38rem);max-height:85vh;overflow:auto;border:1px solid #8d99a5;border-radius:12px;padding:16px;box-sizing:border-box;color:#17263a;background:white;font-size:1rem;line-height:1.55';
+                const add = (tag, text, parent=d) => { const el=document.createElement(tag);el.textContent=text;parent.appendChild(el);return el; };
+                const title=add('h2','תצוגה מקדימה: ייצוא לפי החשבוניות'); title.id='monthlyInvoiceSourcePreviewTitle';
+                add('p',`חודש ${before.monthKey} · ${format}. רק אצל הספקים הבאים הסכום הידני לא ייספר. הוא יישאר שמור ויופיע בקובץ כהערה. חשבוניות חיצוניות יישארו גלויות ולא ייספרו.`);
+                const list=add('ul','');
+                for (const name of before.unresolvedMixed) {
+                    const a=before.core.find(r=>r.name===name), b=after.core.find(r=>r.name===name);
+                    add('li',`${name}: סכום ידני ${outputCurrency(outputCents(a.amount))} לא ייספר. לפי החשבוניות: ${outputCurrency(b.expenseCents-b.commissionCents)} ללא עמלה, ${outputCurrency(b.expenseCents)} כולל עמלה.`,list);
+                }
+                add('p',`סיכום הדוח המוצג כעת: ${outputCurrency(before.total-before.commission)} ללא עמלה, ${outputCurrency(before.total)} כולל עמלה.`);
+                add('p',`סיכום הקובץ שיופק: ${outputCurrency(after.total-after.commission)} ללא עמלה, ${outputCurrency(after.total)} כולל עמלה.`);
+                add('p','אם הקובץ חייב לכלול את הסכום הידני, בחר ביטול. לא יישמר שינוי ולא יופק קובץ.');
+                const buttons=add('div','');buttons.style.cssText='display:flex;flex-wrap:wrap;gap:8px';
+                const cancel=add('button','ביטול',buttons), ok=add('button',`הפק ${format} לפי החשבוניות`,buttons);
+                cancel.type=ok.type='button'; cancel.style.cssText='background:#536579;width:auto';ok.style.width='auto';
+                let accepted=false;
+                cancel.onclick=()=>d.close();ok.onclick=()=>{accepted=true;d.close();};
+                d.addEventListener('close',()=>{d.remove();resolve(accepted);},{once:true});
+                document.body.appendChild(d);
+                try {d.showModal();cancel.focus();} catch (_) {d.remove();resolve(false);}
+            });
+        }
+        async function confirmMonthlySourceExport(before, format) {
+            if (monthlySourcePreviewOpen) return null;
+            monthlySourcePreviewOpen=true;
+            try {
+                const chosen=new Set(before.unresolvedMixed);
+                const after=monthlyReportOutput(chosen);
+                if (!after || after.unresolvedMixed.length) return null;
+                const previewEpoch=monthlyOutputEpoch;
+                const previewActivity=reportWriteState(before.monthKey).activity;
+                if (!(await previewMonthlySourceExport(before,after,format))) return null;
+                if (previewEpoch!==monthlyOutputEpoch || previewActivity!==reportWriteState(before.monthKey).activity ||
+                    monthReportPreviewKey(finalMonthlyReportOutput())!==monthReportPreviewKey(before)) {
+                    alert('הנתונים השתנו אחרי פתיחת התצוגה המקדימה. לא הופק קובץ; פתח את הייצוא מחדש.');
+                    return null;
+                }
+                return { ...after, sourceExportLabel: {
+                    basis: 'סכומי החשבוניות החליפו את הסכום הידני רק אצל הספקים שסומנו בהערות.',
+                    prepared: 'הוכן ב־' + new Intl.DateTimeFormat('he-IL', { dateStyle: 'short', timeStyle: 'long', timeZone: 'Asia/Jerusalem' }).format(new Date()) + ' (שעון ישראל)',
+                    suffix: '-חשבוניות-לספקים-מסומנים'
+                } };
+            } finally { monthlySourcePreviewOpen=false; }
+        }
+        function monthReportPreviewKey(model) {
+            if (!model) return '';
+            return JSON.stringify([model.monthKey,model.unresolvedMixed,model.rows,model.total,model.commission]);
+        }
+
         window.exportInvoicesToPDF = async function() {
-            const { rows, total, hasCommission, totalWithoutCommission, totalWithCommission } = getFinalReportData();
+            const checked = finalMonthlyReportOutput();
+            if (!checked) return;
+            const snapshot = checked.unresolvedMixed.length ? await confirmMonthlySourceExport(checked,'PDF') : checked;
+            if (!snapshot) return;
+            const { rows, total, commission, hasCommission, monthKey, income } = snapshot;
             if (rows.length === 0) { alert("אין נתונים לדוח לחודש זה."); return; }
 
-            const monthKey = getSelectedInvoiceMonth();
+            const source = document.getElementById('invoicesPdfContainer');
+            const exportContainer = source.cloneNode(true);
+            exportContainer.removeAttribute('id');
+            exportContainer.dataset.monthlyPdfExport = '';
+            exportContainer.setAttribute('aria-hidden', 'true');
+            const cell = id => exportContainer.querySelector('#' + id);
             const [y, m] = monthKey.split('-');
             const monthNames = ['ינואר','פברואר','מרץ','אפריל','מאי','יוני','יולי','אוגוסט','ספטמבר','אוקטובר','נובמבר','דצמבר'];
-            document.getElementById('invoicesPdfMonthTitle').innerText = `חודש: ${monthNames[parseInt(m)-1]} ${y}`;
+            cell('invoicesPdfMonthTitle').innerText = `חודש: ${monthNames[parseInt(m)-1]} ${y}`;
 
             const rowsHtml = rows.map(r => {
                 const noAmount = r.amount === '' || r.amount === null || r.amount === undefined;
@@ -5321,68 +5726,58 @@
                 return `
                     <tr>
                         <td style="border:1px solid #999; padding:7px; font-size:14px;">${esc(r.name)}</td>
-                        <td style="border:1px solid #999; padding:7px; font-size:14px; ${isCredit ? 'color:red; font-weight:bold;' : ''}">${noAmount ? '' : Number(r.amount).toFixed(2) + ' ₪ ' + (isCredit ? '(זיכוי)' : '')}</td>
-                        <td style="border:1px solid #999; padding:7px; font-size:14px;">${esc(r.method || '')}</td>
+                        <td style="border:1px solid #999; padding:7px; font-size:14px; ${isCredit ? 'color:red; font-weight:bold;' : ''}">${noAmount ? '' : '<bdi dir="ltr">' + esc(outputCurrency(outputCents(r.amount))) + '</bdi>' + (isCredit ? ' (זיכוי)' : '')}</td>
+                        <td style="border:1px solid #999; padding:7px; font-size:14px;">${esc(reportOutputMethod(r))}</td>
                         <td style="border:1px solid #999; padding:7px; font-size:14px;">${esc(r.notes || '')}</td>
                     </tr>`;
             }).join('');
 
-            document.getElementById('invoicesPdfTableBody').innerHTML = rowsHtml;
-            document.getElementById('invoicesPdfTotalCell').innerText = `${total.toFixed(2)} ₪`;
-            document.getElementById('invoicesPdfTotalLabel').innerText = hasCommission ? 'סה"כ ללא עמלה' : 'סה"כ לתשלום נטו';
-            if (hasCommission) document.getElementById('invoicesPdfTotalCell').innerText = `${totalWithoutCommission.toFixed(2)} ₪`;
-            document.getElementById('invoicesPdfCommRow').style.display = hasCommission ? '' : 'none';
-            document.getElementById('invoicesPdfTotalCommCell').innerText = `${totalWithCommission.toFixed(2)} ₪`;
+            cell('invoicesPdfTableBody').innerHTML = rowsHtml;
+            cell('invoicesPdfTotalCell').innerText = outputCurrency(total);
+            cell('invoicesPdfTotalLabel').innerText = hasCommission ? 'סה"כ ללא עמלה' : 'סה"כ לתשלום נטו';
+            if (hasCommission) cell('invoicesPdfTotalCell').innerText = outputCurrency(total - commission);
+            cell('invoicesPdfCommRow').style.display = hasCommission ? '' : 'none';
+            cell('invoicesPdfTotalCommCell').innerText = outputCurrency(total);
 
             // אזור חשבוניות הכנסה בדוח ה-A4: סיכום נפרד, מוצג רק כשיש חשבוניות הכנסה בחודש
-            const incSection = document.getElementById('invoicesPdfIncomeSection');
-            if (monthlyIncome.length) {
-                document.getElementById('invoicesPdfIncomeTableBody').innerHTML = monthlyIncome.map(inv => `
+            const incSection = cell('invoicesPdfIncomeSection');
+            if (income.length) {
+                cell('invoicesPdfIncomeTableBody').innerHTML = income.map(inv => `
                     <tr>
                         <td style="border:1px solid #999; padding:7px; font-size:14px;">${esc(incomeCustomerName(inv))}</td>
                         <td style="border:1px solid #999; padding:7px; font-size:14px;">${esc(inv.invoiceNumber || '-')}</td>
                         <td style="border:1px solid #999; padding:7px; font-size:14px;">${inv.invoiceDate ? esc(inv.invoiceDate.split('-').reverse().join('/')) : ''}</td>
                         <td style="border:1px solid #999; padding:7px; font-size:14px;">${(Number(inv.amount) || 0).toFixed(2)} ₪</td>
                     </tr>`).join('');
-                document.getElementById('invoicesPdfIncomeTotalCell').innerText =
-                    monthlyIncome.reduce((s, i) => s + (Number(i.amount) || 0), 0).toFixed(2) + ' ₪';
+                cell('invoicesPdfIncomeTotalCell').innerText =
+                    income.reduce((s, i) => s + (Number(i.amount) || 0), 0).toFixed(2) + ' ₪';
                 incSection.style.display = '';
             } else {
                 incSection.style.display = 'none';
             }
 
-            const exportContainer = document.getElementById('invoicesPdfContainer');
-            await new Promise(resolve => setTimeout(resolve, 300));
-
+            cell('invoicesPdfMonthTitle').dataset.monthlyPaperTitle = '';
+            if (snapshot.sourceExportLabel) {
+                const mark = document.createElement('div');
+                mark.dataset.monthlySourceExportLabel = '';
+                mark.style.cssText = 'margin:0 0 10px;padding:7px;border:1px solid #66788c;text-align:center;font-size:14px;background:#edf2f7;line-height:1.45';
+                const basis = document.createElement('strong');
+                basis.textContent = snapshot.sourceExportLabel.basis;
+                const prepared = document.createElement('div');
+                prepared.textContent = snapshot.sourceExportLabel.prepared;
+                mark.append(basis,prepared);
+                cell('invoicesPdfMonthTitle').after(mark);
+            }
+            cell('invoicesPdfTableBody').closest('table').dataset.monthlyExpenseTable = '';
+            incSection.dataset.monthlyIncomeSection = '';
+            exportContainer.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
             try {
-                const canvas = await html2canvas(exportContainer, { scale: 2, useCORS: true, logging: false });
-                if (!canvas || canvas.width === 0 || canvas.height === 0) {
-                    throw new Error("רנדור התמונה נכשל");
-                }
-                const imgData = canvas.toDataURL('image/jpeg', 0.95);
-                const { jsPDF } = window.jspdf;
-                const pdf = new jsPDF('p', 'mm', 'a4');
-                const pageWidth = pdf.internal.pageSize.getWidth();
-                const pageHeight = pdf.internal.pageSize.getHeight();
-
-                let imgWidth = pageWidth - 16;
-                let imgHeight = (canvas.height * imgWidth) / canvas.width;
-
-                if (imgHeight > pageHeight - 16) {
-                    imgHeight = pageHeight - 16;
-                    imgWidth = (canvas.width * imgHeight) / canvas.height;
-                }
-
-                const x = (pageWidth - imgWidth) / 2;
-                const y = 8;
-
-                pdf.addImage(imgData, 'JPEG', x, y, imgWidth, imgHeight);
-
+                const pdf = await rasterMonthlyA4(exportContainer);
                 const blob = pdf.output('blob');
                 const blobUrl = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = blobUrl;
-                a.download = `invoices-summary-${monthKey}.pdf`;
+                a.download = `invoices-summary-${monthKey}${snapshot.sourceExportLabel?.suffix || ''}.pdf`;
                 document.body.appendChild(a);
                 a.click();
                 document.body.removeChild(a);
@@ -5391,14 +5786,17 @@
             }
         };
 
-        window.exportInvoicesToExcel = function() {
-            const { rows, total, hasCommission, totalWithoutCommission, totalWithCommission } = getFinalReportData();
+        window.exportInvoicesToExcel = async function() {
+            const checked = finalMonthlyReportOutput();
+            if (!checked) return;
+            const snapshot = checked.unresolvedMixed.length ? await confirmMonthlySourceExport(checked,'Excel') : checked;
+            if (!snapshot) return;
+            const { rows, total, commission, hasCommission, monthKey } = snapshot;
             if (rows.length === 0) {
                 alert("אין נתונים לדוח לחודש זה לייצוא.");
                 return;
             }
 
-            const monthKey = getSelectedInvoiceMonth();
             const excelData = [
                 ["", "שם הספק", "סכום לתשלום", "אמצעי תשלום", "הערות"]
             ];
@@ -5408,19 +5806,24 @@
                     "",
                     r.name,
                     (r.amount === '' || r.amount === null || r.amount === undefined) ? '' : (Number(r.amount) || 0),
-                    r.method || '',
+                    reportOutputMethod(r),
                     r.notes || ''
                 ]);
             });
 
             if (hasCommission) {
-                excelData.push(["", "סה\"כ ללא עמלה", totalWithoutCommission, "", ""]);
-                excelData.push(["", "סה\"כ כולל עמלה", totalWithCommission, "", ""]);
+                excelData.push(["", "סה\"כ ללא עמלה", (total - commission) / 100, "", ""]);
+                excelData.push(["", "סה\"כ כולל עמלה", total / 100, "", ""]);
             } else {
-                excelData.push(["", "סה\"כ לתשלום נטו", total, "", ""]);
+                excelData.push(["", "סה\"כ לתשלום נטו", total / 100, "", ""]);
             }
 
+            if (snapshot.sourceExportLabel) excelData.unshift([snapshot.sourceExportLabel.basis],[snapshot.sourceExportLabel.prepared]);
             const ws = XLSX.utils.aoa_to_sheet(excelData);
+            if (snapshot.sourceExportLabel) {
+                ws['!merges'] = [0,1].map(r => ({ s: { r, c: 0 }, e: { r, c: 4 } }));
+                ws['!cols'] = [{wch:3},{wch:23},{wch:17},{wch:28},{wch:44}];
+            }
             const wb = XLSX.utils.book_new();
             XLSX.utils.book_append_sheet(wb, ws, "סיכום חודשי");
 
@@ -5429,7 +5832,7 @@
             const blobUrl = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = blobUrl;
-            a.download = `ספקים_חודשי_${monthKey}.xlsx`;
+            a.download = `ספקים_חודשי_${monthKey}${snapshot.sourceExportLabel?.suffix || ''}.xlsx`;
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);

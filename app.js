@@ -5016,6 +5016,7 @@
                 if (g?.externalCount && !g.eligibleCount && ownAmount === 0 && (!hasManualAmount || Number(edit.amount) === 0)) {
                     inlineExternal.set(primary, {
                         amount: outputOwn(edit, 'amount') ? (hasManualAmount ? outputCurrency(outputCents(edit.amount)) : 'ריק') : null,
+                        amountWasZero: hasManualAmount && Number(edit.amount) === 0,
                         method: methodEdited ? (outputText(edit.method).trim() ? outputText(edit.method) : 'ריק') : null,
                         notes: notesEdited ? (outputText(edit.notes).trim() ? outputText(edit.notes) : 'ריק') : null,
                     });
@@ -5058,12 +5059,27 @@
             label.dataset.reportOutputOnly = '';
             label.style.cssText = 'display:block;margin:.25em 0 0;min-height:28px;padding:.15em .25em;color:#294f70;background:#eef5fa;border:1px solid #c7d8e5;border-radius:4px;font-size:.78em;white-space:normal;overflow-wrap:anywhere';
             row.cells[0].appendChild(label);
-            const markers = [outputCurrency(outputCents(source.amount)), source.method, source.notes].map((text, i) => {
+            const markers = [outputCurrency(0), 'חיצוני', ''].map((text, i) => {
                 const marker = document.createElement(i === 0 ? 'bdi' : 'span');
                 if (i === 0) marker.dir = 'ltr';
                 marker.dataset.reportOutputOnly = '';
                 marker.style.cssText = 'display:block;color:#334155;white-space:normal;overflow-wrap:anywhere';
                 marker.textContent = text;
+                if (i === 2) {
+                    const externalLine = document.createElement('span');
+                    externalLine.style.cssText = 'display:block;font-weight:600';
+                    const externalAmount = document.createElement('bdi');
+                    externalAmount.dir = 'ltr';
+                    externalAmount.textContent = outputCurrency(outputCents(source.amount));
+                    externalLine.append('חיצוני', document.createElement('br'), externalAmount, document.createElement('br'), 'לא נספר');
+                    marker.appendChild(externalLine);
+                    if (source.notes) {
+                        const invoiceNote = document.createElement('span');
+                        invoiceNote.style.cssText = 'display:block;margin-top:.25em';
+                        invoiceNote.textContent = 'הערת חשבונית: ' + source.notes;
+                        marker.appendChild(invoiceNote);
+                    }
+                }
                 row.cells[i + 1].insertBefore(marker, fields[i]);
                 return marker;
             });
@@ -5073,10 +5089,14 @@
                 const subline = document.createElement('span');
                 subline.dataset.reportOutputOnly = '';
                 subline.style.cssText = 'display:block;border-top:1px solid #dce4ed;padding-top:.2em;margin-top:.25em;color:#41506a;font-size:.82em;white-space:normal;overflow-wrap:anywhere';
-                subline.textContent = savedLabels[i] + ': ';
-                const value = document.createElement('bdi');
-                value.textContent = text;
-                subline.appendChild(value);
+                if (i === 0 && saved.amountWasZero) {
+                    subline.textContent = 'נשמר ידנית';
+                } else {
+                    subline.textContent = savedLabels[i] + ': ';
+                    const value = document.createElement('bdi');
+                    value.textContent = text;
+                    subline.appendChild(value);
+                }
                 row.cells[i + 1].insertBefore(subline, fields[i]);
                 markers.push(subline);
             });
